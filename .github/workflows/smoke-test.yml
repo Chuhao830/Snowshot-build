@@ -1,0 +1,75 @@
+name: smoke-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_ids:
+        description: 'build run id，取最新产物并用正确 CRT 重打包'
+        required: true
+        default: '47558915787'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 40
+    steps:
+      - name: 替换正确 CRT 并验证、重打包
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $id = ("${{ inputs.run_ids }}" -split ',')[0].Trim()
+          $arts = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/actions/runs/$id/artifacts" -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'smoke' }
+          $art = $arts.artifacts | Where-Object { $_.name -eq 'snowshot-portable' } | Select-Object -First 1
+          curl.exe -sL -H "Authorization: Bearer $env:GH_TOKEN" $art.archive_download_url -o 'art.zip' | Out-Null
+          Remove-Item 'pkg' -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -Path 'art.zip' -DestinationPath 'pkg' -Force
+          $inner = Get-ChildItem 'pkg' -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -Path $inner.FullName -DestinationPath 'pkg/x' -Force
+          $bin = (Resolve-Path 'pkg/x/bin').Path
+
+          Write-Host '--- 替换前 bin 内 msvcp140 版本 ---'
+          (Get-Item (Join-Path $bin 'msvcp140.dll') -ErrorAction SilentlyContinue).VersionInfo.FileVersion
+
+          $crtDirs = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue
+          $cands = foreach ($d in $crtDirs) {
+            $m = Join-Path $d.FullName 'msvcp140.dll'
+            if (Test-Path $m) { [pscustomobject]@{ Dir = $d.FullName; Ver = [version](Get-Item $m).VersionInfo.FileVersion } }
+          }
+          $best = $cands | Sort-Object Ver -Descending | Select-Object -First 1
+          Write-Host "--- 使用 CRT: $($best.Dir) ($($best.Ver)) ---"
+          Get-ChildItem $bin -Filter 'msvcp140*' | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $bin -Filter 'vcruntime140*' | Remove-Item -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $bin 'concrt140.dll') -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -LiteralPath $best.Dir -Filter *.dll | ForEach-Object { Copy-Item $_.FullName (Join-Path $bin $_.Name) -Force }
+          Write-Host '--- 替换后 ---'
+          (Get-Item (Join-Path $bin 'msvcp140.dll')).VersionInfo.FileVersion
+
+          $errF = 'e.txt'; $outF = 'o.txt'
+          $p = Start-Process -FilePath (Join-Path $bin 'snow_shot.exe') -WorkingDirectory $bin -RedirectStandardOutput $outF -RedirectStandardError $errF -PassThru
+          $exited = $p.WaitForExit(15000)
+          if ($exited) {
+            Write-Host "RESULT = 崩溃 exit=$($p.ExitCode)"
+            exit 1
+          } else {
+            Write-Host 'RESULT = OK 存活 15s，开始重打包'
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path $errF) { $e = Get-Content $errF -Raw; if ($e) { Write-Host "stderr: $e" } }
+
+          Remove-Item 'SnowShot-portable-fixed.zip' -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path 'pkg/x/*' -DestinationPath 'SnowShot-portable-fixed.zip' -Force
+          Get-Item 'SnowShot-portable-fixed.zip' | Select-Object Name, Length
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snowshot-portable-fixed
+          path: SnowShot-portable-fixed.zip
+          retention-days: 7

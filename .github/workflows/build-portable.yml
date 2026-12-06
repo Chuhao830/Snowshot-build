@@ -1,0 +1,338 @@
+name: build-portable
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "只跑 deps / 只跑 app / 全部"
+        type: choice
+        options: [all, deps, app]
+        default: all
+
+jobs:
+  deps:
+    if: inputs.stage == 'all' || inputs.stage == 'deps'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CMake（需要 4.2+）
+        uses: lukka/get-cmake@latest
+
+      - name: 准备 vcpkg（钉到仓库 baseline）
+        shell: pwsh
+        run: |
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git .tools/vcpkg
+          git -C .tools/vcpkg checkout 4497409a47f19db373a410a0efb84eca4747adbf
+          .\.tools\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: 编译 vcpkg 依赖（动态 triplet）
+        shell: pwsh
+        timeout-minutes: 320
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:SNOW_VCPKG_DYNAMIC_CRT = "1"
+          $ports = Get-ChildItem cmake/vcpkg-overlay-ports -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'portfile.cmake') } |
+            ForEach-Object { "--overlay-ports=$($_.FullName)" }
+          .\.tools\vcpkg\vcpkg.exe install `
+            --x-manifest-root=. `
+            --x-install-root=.tools/vcpkg/installed/dynamic `
+            --triplet=x64-windows `
+            --host-triplet=x64-windows `
+            --x-feature=snow-shot `
+            @ports `
+            --overlay-triplets=cmake/vcpkg-overlay-triplets `
+            --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 校验依赖 CRT 与主程序一致（必须是 /MD）
+        shell: pwsh
+        run: |
+          $libs = @(
+            ".tools/vcpkg/installed/dynamic/x64-windows/lib/opencv_core4.lib",
+            ".tools/vcpkg/installed/dynamic/x64-windows/lib/minizip.lib"
+          )
+          $bad = @()
+          foreach ($l in $libs) {
+            if (-not (Test-Path $l)) { Write-Host "缺库，跳过：$l"; continue }
+            $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($l))
+            if ($text.Contains("MT_StaticRelease")) { $bad += $l }
+          }
+          if ($bad.Count -gt 0) {
+            Write-Host "以下静态库仍是 /MT，会让主程序链接报 LNK2038："
+            $bad | ForEach-Object { Write-Host "  $_" }
+            exit 1
+          }
+          Write-Host "CRT 校验通过：关键静态库均为 /MD"
+
+      - name: 缓存依赖产物
+        uses: actions/cache/save@v4
+        with:
+          path: .tools/vcpkg/installed/dynamic
+          key: vcpkg-dynamic-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-overlay-ports/**', 'cmake/vcpkg-overlay-triplets/**', 'cmake/vcpkg-msvc-145-14.51-toolchain.cmake', 'cmake/vcpkg-windows-triplet-environment.cmake') }}
+
+  app:
+    if: ${{ !cancelled() && (inputs.stage == 'all' || inputs.stage == 'app') }}
+    needs: [deps]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: 静态预检（秒级拦截宏守卫/续行符/断言计数/开关拼写）
+        shell: pwsh
+        run: |
+          $env:PYTHONIOENCODING = "utf-8"
+          python scripts/preflight_check.py .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+      - name: CMake（需要 4.2+）
+        uses: lukka/get-cmake@latest
+
+      - name: 恢复依赖产物
+        uses: actions/cache/restore@v4
+        with:
+          path: .tools/vcpkg/installed/dynamic
+          key: vcpkg-dynamic-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-overlay-ports/**', 'cmake/vcpkg-overlay-triplets/**', 'cmake/vcpkg-msvc-145-14.51-toolchain.cmake', 'cmake/vcpkg-windows-triplet-environment.cmake') }}
+          fail-on-cache-miss: true
+
+      - name: 准备 vcpkg 工具链脚本
+        shell: pwsh
+        run: |
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git .tools/vcpkg-src
+          git -C .tools/vcpkg-src checkout 4497409a47f19db373a410a0efb84eca4747adbf
+          New-Item -ItemType Directory -Force .tools/vcpkg | Out-Null
+          Copy-Item .tools/vcpkg-src/scripts -Recurse -Force .tools/vcpkg/scripts
+          # vcpkg 的 toolchain 会向上查找 .vcpkg-root 标记文件，缺了会报 Could not find .vcpkg-root
+          Copy-Item .tools/vcpkg-src/.vcpkg-root -Force .tools/vcpkg/.vcpkg-root
+          Remove-Item .tools/vcpkg-src -Recurse -Force
+          if (-not (Test-Path .tools/vcpkg/.vcpkg-root)) { throw ".vcpkg-root 未就位" }
+
+      - name: 安装动态 Qt 6.12.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Qt 6.12 起官方仓库改为按编译器架构分目录，没有顶层 Updates.xml，
+          # install-qt-action / aqtinstall 会报 Failed to locate XML data。
+          # 这里直接取官方归档（7z 解包后根即 bin/include/lib），解到目标前缀。
+          $base = "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6120/qt6_6120_msvc2022_64/qt.qt6.6120.win64_msvc2022_64"
+          $tag = "6.12.0-0-202609280346"
+          $suffix = "-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+          $prefix = "C:\Qt\6.12.0\msvc2022_64"
+          New-Item -ItemType Directory -Force "C:\Qt\pkgs", $prefix | Out-Null
+          foreach ($p in @("qtbase", "qtsvg", "qttools", "qtdeclarative", "qttranslations")) {
+            $name = "$tag$p$suffix"
+            curl.exe -L --fail --retry 3 --retry-delay 5 -o "C:\Qt\pkgs\$name" "$base/$name"
+            if ($LASTEXITCODE -ne 0) { throw "下载失败: $name" }
+            7z x "C:\Qt\pkgs\$name" "-o$prefix" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "解包失败: $name" }
+          }
+          if (-not (Test-Path "$prefix\bin\Qt6Core.dll")) { throw "Qt6Core.dll 未就位" }
+          if (-not (Test-Path "$prefix\bin\Qt6Svg.dll")) { throw "Qt6Svg.dll 未就位" }
+          if (-not (Test-Path "$prefix\bin\windeployqt.exe")) { throw "windeployqt 缺失" }
+          Get-ChildItem "$prefix\bin" -Filter "Qt6*.dll" | Select-Object -ExpandProperty Name
+          "C:\Qt\6.12.0\msvc2022_64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "QT_ROOT_DIR=$prefix" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "CMAKE_PREFIX_PATH=$prefix" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: 初始化 OCR 子模块
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dst = "snow-crates/crates/simd-paddle-ocr-rs"
+          if (Test-Path "$dst/Cargo.toml") { Write-Host "子模块已就位"; exit 0 }
+          git clone --filter=blob:none https://github.com/mg-chao/simd-paddle-ocr-rs.git $dst
+          git -C $dst checkout 3a9d9215c132d5a9f9a0232e7f8fec659e7dd5a3
+          if (-not (Test-Path "$dst/rust-toolchain.toml")) { throw "OCR 子模块内容缺失" }
+
+      - name: Rust 工具链
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-pc-windows-msvc
+          rustup default stable
+          rustup toolchain install nightly-2026-09-08 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 预取并修补 shaderc（去掉 spirv-tools 写死的 /MP4）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fetch --manifest-path snow-crates/Cargo.toml --target x86_64-pc-windows-msvc
+          $cacheRoot = Join-Path $env:USERPROFILE ".cargo\registry\cache"
+          $srcRoot = Join-Path $env:USERPROFILE ".cargo\registry\src"
+          # 手动解包 shaderc-sys（cargo fetch 不会自动解包，必须自己铺到 registry/src 并写 .cargo-ok）
+          Get-ChildItem $cacheRoot -Recurse -Filter "shaderc-sys-0.10.1.crate" | ForEach-Object {
+            $hashDir = $_.Directory.Name
+            $dest = Join-Path $srcRoot "$hashDir\shaderc-sys-0.10.1"
+            if (-not (Test-Path $dest)) {
+              New-Item -ItemType Directory -Path $dest -Force | Out-Null
+              tar -xzf $_.FullName -C $dest --strip-components=1
+              if ($LASTEXITCODE -ne 0) { throw "解包 shaderc-sys 失败" }
+              New-Item -ItemType File -Path (Join-Path $dest ".cargo-ok") -Force | Out-Null
+            }
+          }
+          $patched = 0
+          Get-ChildItem $srcRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $p = Join-Path $_.FullName "shaderc-sys-0.10.1\build\spirv-tools"
+            if (Test-Path $p) {
+              Get-ChildItem $p -Recurse -Filter CMakeLists.txt | ForEach-Object {
+                $c = Get-Content $_.FullName -Raw
+                if ($c -match '/MP4') {
+                  ($c -replace '/MP4', '') | Set-Content $_.FullName -NoNewline
+                  $patched++
+                }
+              }
+            }
+          }
+          if ($patched -eq 0) { throw "没找到需要修补的 spirv-tools CMakeLists（/MP4）" }
+          Write-Host "已修补 $patched 个文件"
+
+      - name: 配置（动态 Qt / 动态 vcpkg）
+        shell: pwsh
+        run: |
+          # 输出目录故意放到极短路径 D:\b：MSVC 有 255 字符路径硬限制，
+          # 长路径会报 "Cannot open compiler generated file: ''"（spirv-tools 的 obj 路径就超了）。
+          cmake --preset snow-shot-msvc-release -B D:\b `
+            -DSNOW_APPS_RELEASE_STATIC=OFF `
+            -DSNOW_APPS_QT_STATIC=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_INSTALL=OFF `
+            -DVCPKG_INSTALLED_DIR="$PWD/.tools/vcpkg/installed/dynamic" `
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF `
+            -DSNOW_APPS_PACKAGE_SNOW_SHOT=OFF `
+            -DSNOW_APPS_BUILD_TESTS=OFF `
+            -DSNOW_APPS_BUILD_SNOW_SHOT_MINI=OFF `
+            -DSNOW_SHOT_BUILD_RUNTIME_TESTS=OFF `
+            -DSNOW_APPS_STRICT_COMPILE=OFF `
+            -DSNOW_SHOT_ENABLE_CRASH_REPORTING=OFF `
+            -DSNOW_SHOT_ENABLE_LICENSE_BUNDLE=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 编译
+        shell: pwsh
+        timeout-minutes: 240
+        run: |
+          # shaderc-sys 内置 spirv-tools 用 Ninja 生成器编译，而 MSVC 的 /MP
+          # 与 Ninja + /showIncludes 组合会报 error C1083 "Cannot open compiler
+          # generated file: ''"。内层构建继承环境变量，这里把 /MP 全部摘掉。
+          Remove-Item Env:_CL_ -ErrorAction SilentlyContinue
+          Remove-Item Env:CL -ErrorAction SilentlyContinue
+          if ($env:CXXFLAGS) { $env:CXXFLAGS = ($env:CXXFLAGS -replace '/MP\d*', '') }
+          if ($env:CFLAGS) { $env:CFLAGS = ($env:CFLAGS -replace '/MP\d*', '') }
+          $env:CL = "/EHsc /MD"
+          cmake --build D:\b --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 安装到便携目录
+        shell: pwsh
+        run: |
+          cmake --install D:\b --config Release --prefix dist/SnowShot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = "dist/SnowShot"
+          $binDir = Join-Path $stage "bin"
+          # Qt 部署脚本把 plugins/translations 放在安装前缀顶层，统一收进 bin，避免散落。
+          foreach ($name in @("plugins", "translations", "qml")) {
+            $src = Join-Path $stage $name
+            if (Test-Path $src) {
+              Move-Item -LiteralPath $src -Destination (Join-Path $binDir $name) -Force
+            }
+          }
+          # 顶层不允许出现散落的 dll（历史上 vcpkg 依赖被复制到此处，与 bin 重名）。
+          Get-ChildItem -LiteralPath $stage -File -Filter *.dll | Remove-Item -Force
+          # 第三方运行库统一放进 bin；与 Qt 自带同名文件冲突时保留已有（Qt）版本。
+          $vcpkgBin = ".tools/vcpkg/installed/dynamic/x64-windows/bin"
+          $skipped = @()
+          if (Test-Path $vcpkgBin) {
+            Get-ChildItem -LiteralPath $vcpkgBin -Filter *.dll | ForEach-Object {
+              $dest = Join-Path $binDir $_.Name
+              if (Test-Path $dest) { $skipped += $_.Name } else { Copy-Item $_.FullName $dest }
+            }
+          }
+          # Qt 默认部署清单偏窄：补齐图标引擎与图片格式插件，否则 jpg/ico 与 SVG 图标加载会失败。
+          $qtPlugins = "C:/Qt/6.12.0/msvc2022_64/plugins"
+          foreach ($group in @("imageformats", "iconengines")) {
+            $src = Join-Path $qtPlugins $group
+            if (Test-Path $src) {
+              $dest = Join-Path $binDir "plugins/$group"
+              New-Item -ItemType Directory -Path $dest -Force | Out-Null
+              Get-ChildItem -LiteralPath $src -Filter *.dll |
+                Where-Object { $_.Name -notmatch "d\.dll$" } |
+                ForEach-Object { Copy-Item $_.FullName $dest -Force }
+            }
+          }
+          # 便携包必须自带 MSVC 运行库，否则干净机器报缺少 VCRUNTIME140.dll。
+          # 关键：一台机器上会并存 VC142/VC143/VC145 多套 CRT，必须选 msvcp140 版本最高的那套，
+          # 否则先拷进去的 14.29 旧版会挡住新版的覆盖，导致与 14.52 编译的 exe 混用而启动崩溃。
+          $crtDirCandidates = @()
+          if ($env:VCToolsRedistDir) {
+            $crtDirCandidates += Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir "x64") -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like 'Microsoft.VC*.CRT' }
+          }
+          $crtDirCandidates += Get-ChildItem -Path "C:/Program Files/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue
+          $crtCandidates = foreach ($d in $crtDirCandidates) {
+            $m = Join-Path $d.FullName "msvcp140.dll"
+            if (Test-Path $m) {
+              [pscustomobject]@{ Dir = $d.FullName; Ver = [version](Get-Item $m).VersionInfo.FileVersion }
+            }
+          }
+          $bestCrt = $crtCandidates | Sort-Object Ver -Descending | Select-Object -First 1
+          $crtCopied = 0
+          if ($bestCrt) {
+            Write-Host "选择 MSVC 运行库: $($bestCrt.Dir) (msvcp140 $($bestCrt.Ver))"
+            Get-ChildItem -LiteralPath $bestCrt.Dir -Filter *.dll | ForEach-Object {
+              Copy-Item $_.FullName (Join-Path $binDir $_.Name) -Force
+              $crtCopied++
+            }
+          } else {
+            Write-Host "::warning::未找到 MSVC 运行库目录"
+          }
+          # 编译期工具 dll 从 vcpkg bin 混进来，运行不需要。
+          foreach ($junk in @("pkgconf-7.dll")) {
+            $junkPath = Join-Path $binDir $junk
+            if (Test-Path $junkPath) { Remove-Item -LiteralPath $junkPath -Force }
+          }
+          # OCR 资产是 POST_BUILD 生成在构建树里，cmake --install 不管它，这里补进 assets/ocr。
+          $ocrSource = Get-ChildItem -Path "D:/b" -Recurse -Directory -Filter ocr -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\assets\ocr" } | Select-Object -First 1
+          if ($ocrSource) {
+            $ocrDest = Join-Path $binDir "assets/ocr"
+            New-Item -ItemType Directory -Path $ocrDest -Force | Out-Null
+            Copy-Item -Path (Join-Path $ocrSource.FullName "*") -Destination $ocrDest -Recurse -Force
+            Write-Host "OCR 资产已补入: $($ocrSource.FullName)"
+          } else {
+            Write-Host "::warning::未在构建树找到 assets/ocr，OCR 功能将不可用"
+          }
+          # qt.conf 保证 Qt 从 bin 内解析插件与翻译目录。
+          $qtConf = "[Paths]`nPrefix = .`nPlugins = plugins`nTranslations = translations`n[Platforms]`nWindowsArguments = fontengine=gdi`n"
+          Set-Content -LiteralPath (Join-Path $binDir "qt.conf") -Value $qtConf -Encoding ascii
+          Write-Host "同名的 vcpkg dll（已跳过）: $($skipped -join ', ')"
+          Write-Host "--- 顶层内容 ---"
+          Get-ChildItem $stage | Select-Object Name, Length
+          Write-Host "--- bin 内 dll 数量 ---"
+          (Get-ChildItem $binDir -Filter *.dll).Count
+          Write-Host "--- 顶层散落 dll 数量（应为 0）---"
+          (Get-ChildItem $stage -File -Filter *.dll).Count
+          Write-Host "--- 补入 MSVC 运行库数量 / 插件目录 / OCR 资产 ---"
+          Write-Host "crt=$crtCopied"
+          $crtVer = (Get-Item (Join-Path $binDir "msvcp140.dll") -ErrorAction SilentlyContinue).VersionInfo.FileVersion
+          Write-Host "msvcp140 版本=$crtVer"
+          (Get-ChildItem (Join-Path $binDir "plugins") -Directory).Name -join ","
+          Write-Host "ocr=$(Test-Path (Join-Path $binDir 'assets/ocr'))"
+          if (-not (Test-Path (Join-Path $binDir "msvcp140.dll"))) { Write-Host "::warning::仍未找到 MSVC 运行库" }
+
+      - name: 打包 zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/SnowShot/* -DestinationPath "SnowShot-portable.zip" -Force
+          Get-Item SnowShot-portable.zip | Select-Object Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snowshot-portable
+          path: SnowShot-portable.zip
+          compression-level: 0
+          retention-days: 30
